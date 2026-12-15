@@ -1,4 +1,4 @@
-# LinkedIn Jobs Crawler - Documentation
+# Jobs Crawler - Documentation
 
 Welcome to the comprehensive documentation for the LinkedIn Jobs Crawler project. This folder contains detailed information about all aspects of the project.
 
