@@ -1,0 +1,26 @@
+[project]
+name = "linkedin-jobs-crawler"
+version = "0.1.0"
+description = "Multi-board job crawler for LinkedIn, Glassdoor, Indeed, StackOverflow, and StartupMap"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31.0",
+    "beautifulsoup4>=4.12.2",
+    "lxml>=4.9.3",
+    "python-dateutil>=2.8.2",
+    "ddgs>=9.0.0",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=7.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["config*", "models*", "filters*", "scrapers*", "tests*"]
+exclude = ["venv_new*"]
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"

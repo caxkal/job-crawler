@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Job Board Crawler</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header><div class="header-inner"><h1>Job Board</h1><span class="header-label">LinkedIn search</span></div></header>
+
+  <main>
+    <aside>
+      <div class="section-label">Search</div>
+      <h2>Find your next role.</h2>
+      <form id="search-form">
+        <div>
+        <label for="keywords">Keywords</label>
+        <input type="text" id="keywords" required>
+        </div>
+
+        <div>
+        <label for="locations">Locations (comma separated)</label>
+        <input type="text" id="locations" placeholder="Berlin, Remote">
+        </div>
+
+        <div>
+        <label for="level">Position level</label>
+        <select id="level"></select>
+        </div>
+
+        <div>
+        <label for="min_salary">Minimum salary (EUR)</label>
+        <input type="number" id="min_salary" min="0" step="1000">
+        </div>
+
+        <button type="submit" id="search-btn"><span class="spinner" id="button-spinner" aria-hidden="true" hidden></span><span id="search-btn-text">Search</span></button>
+        <button type="button" id="stop-btn" hidden>Stop search</button>
+      </form>
+    </aside>
+
+    <section>
+      <div class="results-heading"><div><div class="section-label">Your search</div><h2>Opportunities</h2></div><div class="stats" id="stats"></div></div>
+      <div class="status" id="status" role="status" aria-live="polite"><span class="spinner" id="search-spinner" aria-hidden="true" hidden></span><span id="status-text">Configure filters and press Search.</span></div>
+
+      <div class="toolbar">
+        <input type="text" id="filter" aria-label="Filter results" placeholder="Filter jobs or skills">
+        <select id="sort">
+          <option value="date">Sort: newest first</option>
+          <option value="company">Sort: company</option>
+          <option value="title">Sort: title</option>
+          <option value="level">Sort: level</option>
+        </select>
+      </div>
+
+      <div class="grid" id="results"></div>
+    </section>
+  </main>
+
+  <script>
+    const LEVEL_OPTIONS = ["Principal", "Manager", "Staff", "Senior"];
+    const $ = (selector) => document.querySelector(selector);
+    let allJobs = [];
+    let isSearching = false;
+    let searchId = null;
+    let searchStarted = false;
+    let stopRequested = false;
+
+    function esc(value) {
+      return String(value ?? "").replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    function safeLogoUrl(value) {
+      try {
+        const url = new URL(value, location.origin);
+        return (url.origin === location.origin && /^\/api\/logo\/[a-f0-9]{64}$/.test(url.pathname)) ||
+          (url.protocol === "https:" && url.hostname.endsWith(".licdn.com")) ? url.href : "";
+      } catch (_) {
+        return "";
+      }
+    }
+
+    function splitList(text) {
+      return text.split(",").map((s) => s.trim()).filter(Boolean);
+    }
+
+    function setStatus(message, isError = false) {
+      const el = $("#status");
+      $("#status-text").textContent = message;
+      el.classList.toggle("error", isError);
+    }
+
+    function renderLevels(selected) {
+      $("#level").innerHTML = LEVEL_OPTIONS.map((level) => `
+        <option value="${esc(level)}" ${level === selected[0] ? "selected" : ""}>${esc(level)}</option>
+      `).join("");
+    }
+
+    async function loadConfig() {
+      const cfg = await (await fetch("/api/config")).json();
+      $("#keywords").value = "Software Engineer";
+      $("#locations").value = cfg.locations.join(", ");
+      $("#min_salary").value = cfg.min_salary_eur;
+      renderLevels(cfg.levels);
+    }
+
+    function formatSalary(salary, source, cachedAt) {
+      if (!salary || (salary.min_salary == null && salary.max_salary == null)) return `<div class="muted">No salary info found</div>`;
+      const min = salary.min_salary ? Number(salary.min_salary).toLocaleString() : "";
+      const max = salary.max_salary ? Number(salary.max_salary).toLocaleString() : "";
+      const range = min && max ? `${min} – ${max}` : (min || max);
+      const label = salary.is_estimated ? " <span class=\"muted\">(estimated)</span>" : "";
+      const provenance = source === "localDB" ? `localDB${cachedAt ? `, saved ${esc(cachedAt.slice(0, 10))}` : ""}` : "Live";
+      const sources = (salary.sources || []).map((s) =>
+        `<div>${esc(s.source)}: <a href="${esc(s.url)}" target="_blank" rel="noopener">${Number(s.min).toLocaleString()} – ${Number(s.max).toLocaleString()} €</a></div>`
+      ).join("");
+      return `<div class="salary">${esc(range)} ${esc(salary.currency)}${label}<span class="salary-origin">${provenance}</span></div>${sources ? `<div class="sources">${sources}</div>` : ""}`;
+    }
+
+    function renderStats(jobs) {
+      const companies = new Set(jobs.map((j) => j.company)).size;
+      const byLevel = {};
+      jobs.forEach((j) => { byLevel[j.level] = (byLevel[j.level] || 0) + 1; });
+
+      const levelCards = Object.entries(byLevel).map(([level, count]) =>
+        `<div class="stat"><strong>${count}</strong><span>${esc(level)}</span></div>`
+      ).join("");
+
+      $("#stats").innerHTML = `
+        <div class="stat"><strong>${jobs.length}</strong><span>Jobs found</span></div>
+        <div class="stat"><strong>${jobs.filter((job) => job.is_new).length}</strong><span>New</span></div>
+        <div class="stat"><strong>${companies}</strong><span>Companies</span></div>
+        ${levelCards}
+      `;
+    }
+
+    const BOARDS = {
+      linkedin: { name: "LinkedIn", color: "#0a66c2", mark: "in" },
+      indeed: { name: "Indeed", color: "#2164f3", mark: "i" },
+      stepstone: { name: "StepStone", color: "#1f2a6b", mark: "S" },
+      xing: { name: "Xing", color: "#006567", mark: "X" },
+    };
+
+    function boardBadge(board) {
+      const info = BOARDS[board] || { name: board || "Unknown", color: "#53665a", mark: (board || "?")[0].toUpperCase() };
+      return `<span class="board-badge" style="--board: ${info.color}" title="${esc(info.name)}" aria-label="${esc(info.name)}"><i>${esc(info.mark)}</i></span>`;
+    }
+
+    function jobCard(job) {
+      const date = (job.date_posted || "").slice(0, 10);
+      const firstSeen = (job.first_seen || "").slice(0, 10);
+      const originalPosted = (job.original_posted || "").slice(0, 10);
+      const salary = job.salary;
+      const skills = Array.isArray(job.skills) ? job.skills : [];
+      const logo = safeLogoUrl(job.logo_url);
+      const initials = (job.company || "?").trim().split(/\s+/).slice(0, 2).map((word) => word[0]).join("").toUpperCase();
+      const hasDescription = job.description && job.description !== "No description available";
+      const amount = salary?.min_salary ?? salary?.max_salary;
+      const minimum = Number($("#min_salary").value) || 0;
+      let salaryClass = "";
+      let salaryStatus = "";
+      if (amount == null || !Number.isFinite(Number(amount))) {
+        salaryClass = "salary-unknown";
+        salaryStatus = "Salary unknown";
+      } else if (minimum && salary.currency !== "EUR") {
+        salaryClass = "salary-unknown";
+        salaryStatus = "Salary cannot be compared to EUR minimum";
+      } else if (minimum && Number(amount) < minimum) {
+        salaryClass = "salary-below";
+        salaryStatus = salary.max_salary != null && Number(salary.max_salary) >= minimum
+          ? "Salary range starts below minimum"
+          : "Below minimum salary";
+      }
+      const skillsHtml = `<details class="description"><summary>Skills</summary><div class="skills-list">${skills.length ? skills.map((skill) => `<span class="skill">${esc(skill)}</span>`).join("") : `<span class="muted">${hasDescription ? "No skills detected" : "Unavailable"}</span>`}</div></details>`;
+      return `
+        <article class="card ${salaryClass} ${job.is_new ? "is-new" : ""}">
+          <div class="card-head">
+            <div class="company-logo" aria-hidden="true"><span>${esc(initials)}</span>${logo ? `<img class="company-image" src="${esc(logo)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ""}</div>
+            <div class="card-title"><a href="${esc(job.job_url)}" target="_blank" rel="noopener">${esc(job.title)}</a><div class="company-name">${esc(job.company)}</div></div>
+            ${boardBadge(job.board)}
+            <span class="listing-status">${job.is_new ? "New" : job.is_similar ? "Similar listing seen before" : "Seen before"}</span>
+          </div>
+          <div class="meta">
+            <span>${esc(job.location)}</span>
+            <span>Posted: ${esc(date || "Unknown")}</span>
+            ${originalPosted && originalPosted !== date ? `<span>Originally posted: ${esc(originalPosted)}</span>` : ""}
+            ${firstSeen ? `<span>First seen: ${esc(firstSeen)}</span>` : ""}
+          </div>
+          <div class="tags"><span class="tag level">${esc(job.level)}</span></div>
+          ${formatSalary(job.salary, job.salary_source, job.salary_cached_at)}
+          ${salaryStatus ? `<div class="salary-status">${salaryStatus}</div>` : ""}
+          ${skillsHtml}
+          ${hasDescription ? `<details class="description"><summary>Job description</summary><div class="description-text">${esc(job.description)}</div></details>` : ""}
+          <div class="job-actions"><a href="https://www.google.com/search?q=${encodeURIComponent(`${job.title} ${job.company} salary`)}" target="_blank" rel="noopener">Search salary</a><a class="view-role" href="${esc(job.job_url)}" target="_blank" rel="noopener">View role →</a></div>
+        </article>`;
+    }
+
+    const SORTERS = {
+      date: (a, b) => (b.date_posted || "").localeCompare(a.date_posted || ""),
+      company: (a, b) => a.company.localeCompare(b.company),
+      title: (a, b) => a.title.localeCompare(b.title),
+      level: (a, b) => a.level.localeCompare(b.level),
+    };
+
+    function renderJobs() {
+      const query = $("#filter").value.trim().toLowerCase();
+      const minimum = Number($("#min_salary").value) || 0;
+      const eligibleJobs = allJobs.filter((job) => {
+        const amount = job.salary?.max_salary ?? job.salary?.min_salary;
+        return !minimum || job.salary?.currency !== "EUR" || amount == null ||
+          !Number.isFinite(Number(amount)) || Number(amount) > minimum * 0.9;
+      });
+      renderStats(eligibleJobs);
+      const jobs = eligibleJobs
+        .filter((j) => !query || [j.title, j.company, j.location, ...(j.skills || [])].join(" ").toLowerCase().includes(query))
+        .sort(SORTERS[$("#sort").value]);
+
+      $("#results").innerHTML = jobs.length
+        ? jobs.map(jobCard).join("")
+        : (isSearching && !eligibleJobs.length ? "" : '<p class="muted">No jobs match the current filter.</p>');
+    }
+
+    function handleEvent(event) {
+      if (event.type === "started") {
+        searchStarted = true;
+        if (stopRequested) requestStop();
+      } else if (event.type === "job") {
+        allJobs.push(event.job);
+        renderJobs();
+        if (!stopRequested) setStatus(`Checked ${allJobs.length} jobs so far...`);
+      } else if (event.type === "done") {
+        setStatus(`Search complete for "${event.keywords}".`);
+      } else if (event.type === "stopped") {
+        setStatus(`Search stopped. ${allJobs.length} jobs found.`);
+      } else if (event.type === "error") {
+        throw new Error(event.error);
+      }
+    }
+
+    async function requestStop() {
+      try {
+        const response = await fetch("/api/search/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ search_id: searchId }),
+        });
+        if (!response.ok) throw new Error(response.statusText);
+      } catch (err) {
+        if (isSearching) {
+          stopRequested = false;
+          $("#stop-btn").disabled = false;
+          setStatus(`Could not stop search: ${err.message}`, true);
+        }
+      }
+    }
+
+    function stopSearch() {
+      if (!isSearching || stopRequested) return;
+      stopRequested = true;
+      $("#stop-btn").disabled = true;
+      setStatus("Stopping search...");
+      if (searchStarted) requestStop();
+    }
+
+    async function search(event) {
+      event.preventDefault();
+      if (isSearching) return;
+      searchId = crypto.randomUUID().replace(/-/g, "");
+      searchStarted = false;
+      stopRequested = false;
+      const body = {
+        search_id: searchId,
+        keywords: $("#keywords").value.trim(),
+        locations: splitList($("#locations").value),
+        levels: [$("#level").value],
+        min_salary_eur: Number($("#min_salary").value) || 0,
+      };
+
+      isSearching = true;
+      allJobs = [];
+      renderJobs();
+      $("#search-btn").disabled = true;
+      $("#search-btn-text").textContent = "Searching...";
+      $("#button-spinner").hidden = false;
+      $("#search-spinner").hidden = false;
+      $("#stop-btn").hidden = false;
+      $("#stop-btn").disabled = false;
+      setStatus("Searching LinkedIn... jobs appear as they are found.");
+      try {
+        const res = await fetch("/api/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) throw new Error((await res.json()).error || res.statusText);
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let newline;
+          while ((newline = buffer.indexOf("\n")) >= 0) {
+            const line = buffer.slice(0, newline).trim();
+            buffer = buffer.slice(newline + 1);
+            if (line) handleEvent(JSON.parse(line));
+          }
+        }
+      } catch (err) {
+        setStatus(`Error: ${err.message}`, true);
+      } finally {
+        isSearching = false;
+        $("#search-spinner").hidden = true;
+        $("#button-spinner").hidden = true;
+        $("#search-btn").disabled = false;
+        $("#search-btn-text").textContent = "Search";
+        $("#stop-btn").hidden = true;
+        renderJobs();
+      }
+    }
+
+    $("#search-form").addEventListener("submit", search);
+    $("#stop-btn").addEventListener("click", stopSearch);
+    $("#filter").addEventListener("input", renderJobs);
+    $("#min_salary").addEventListener("input", renderJobs);
+    $("#sort").addEventListener("change", renderJobs);
+    $("#results").addEventListener("error", (event) => {
+      if (event.target.matches("img.company-image")) event.target.remove();
+    }, true);
+    loadConfig();
+  </script>
+</body>
+</html>
